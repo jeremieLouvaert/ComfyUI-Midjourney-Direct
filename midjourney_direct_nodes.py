@@ -12,6 +12,7 @@ import os
 import io
 import json
 import time
+import uuid
 import hashlib
 
 import numpy as np
@@ -44,6 +45,7 @@ VERSIONS = {
     "v6.1": "6.1",
     "v6": "6",
     "niji-6": "niji-6",
+    "v8.2 (LegNext Pro only)": "8.2",
     "v8.1 (LegNext Pro only)": "8.1",
     "v8 (LegNext Pro only)": "8",
     "v8 hd (LegNext Pro, 4x cost)": "8-hd",
@@ -80,9 +82,9 @@ def _resolve_api_key(api_key_input=""):
         return env_key
 
     if folder_paths is not None:
-        root = os.path.dirname(folder_paths.get_output_directory())
+        root = getattr(folder_paths, "base_path", None) or os.path.dirname(folder_paths.get_output_directory())
     else:
-        root = os.path.dirname(__file__)
+        root = os.path.dirname(os.path.abspath(__file__))
     key_file = os.path.join(root, "legnext_api_key.txt")
     if os.path.exists(key_file):
         with open(key_file, "r", encoding="utf-8") as f:
@@ -109,14 +111,61 @@ def _pil_to_tensor(pil_image):
     return torch.from_numpy(img_np).unsqueeze(0)
 
 
-def _download_image(url, timeout=60.0):
-    r = requests.get(url, timeout=timeout)
-    r.raise_for_status()
-    return Image.open(io.BytesIO(r.content))
+_SAVE_COUNTER = 0
+
+
+def _get_output_dir():
+    if folder_paths is not None:
+        return folder_paths.get_output_directory()
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), "output")
+
+
+def _save_image(pil_image, job_id=""):
+    global _SAVE_COUNTER
+    out_dir = os.path.join(_get_output_dir(), "midjourney_direct")
+    os.makedirs(out_dir, exist_ok=True)
+    now = time.time()
+    ms = int((now % 1.0) * 1000)
+    stamp = time.strftime("%Y%m%d_%H%M%S", time.localtime(now))
+    _SAVE_COUNTER = (_SAVE_COUNTER + 1) % 10000
+    short_id = f"_{job_id[:8]}" if job_id else ""
+    filepath = os.path.join(out_dir, f"mj_{stamp}_{ms:03d}_{_SAVE_COUNTER:04d}{short_id}.png")
+    pil_image.convert("RGB").save(filepath, format="PNG")
+    return filepath
+
+
+def _download_image(url, timeout=60.0, retries=3, retry_delay=2.0):
+    last_err = None
+    attempts = max(1, int(retries))
+    for attempt in range(1, attempts + 1):
+        try:
+            r = requests.get(url, timeout=timeout)
+            r.raise_for_status()
+            img = Image.open(io.BytesIO(r.content))
+            img.load()
+            return img
+        except (requests.RequestException, OSError) as e:
+            last_err = e
+            if attempt < attempts:
+                print(
+                    f"[Midjourney Direct] Download attempt {attempt}/{attempts} failed ({e}); "
+                    f"retrying in {retry_delay:.0f}s..."
+                )
+                time.sleep(retry_delay)
+    raise RuntimeError(
+        f"[Midjourney Direct] Failed to download image after {attempts} attempts from {url}: {last_err}"
+    ) from last_err
+
+
+def _resolve_version(version):
+    if version in VERSIONS:
+        return VERSIONS[version]
+    print(f"[Midjourney Direct] Warning: unknown version {version!r}, falling back to v7")
+    return "7"
 
 
 # ---------------------------------------------------------------------------
-# PROMPT BUILDING — append Midjourney-style flags to the text prompt.
+# PROMPT BUILDING - append Midjourney-style flags to the text prompt.
 # LegNext's pool runs real Midjourney, so native flag syntax is the most
 # reliable path (avoids guessing whether they accept structured JSON fields).
 # ---------------------------------------------------------------------------
@@ -124,8 +173,13 @@ def _download_image(url, timeout=60.0):
 def _build_prompt(prompt, version, aspect_ratio, seed,
                   style_raw, weird, chaos, stylize, quality,
                   turbo, draft, iw, negative, tile):
+    if turbo and draft:
+        raise ValueError(
+            "[Midjourney Direct] Cannot enable both turbo and draft at the same time (--turbo and --draft conflict)."
+        )
+
     parts = [prompt.strip()]
-    version_value = VERSIONS[version]
+    version_value = _resolve_version(version)
 
     # Model/version: niji is its own flag, hd is suffix on --v 8
     if version_value == "niji-6":
@@ -147,13 +201,25 @@ def _build_prompt(prompt, version, aspect_ratio, seed,
     if stylize is not None and int(stylize) != 100:
         parts.append(f"--s {int(stylize)}")
     if quality and quality != "1":
-        parts.append(f"--q {quality}")
+        if draft:
+            print(f"[Midjourney Direct] Warning: quality={quality} ignored when draft=True.")
+        elif quality == "4" and version_value in ("6", "6.1", "niji-6"):
+            print(
+                f"[Midjourney Direct] Warning: quality=4 is not supported on version {version_value}, "
+                "using quality=2 instead."
+            )
+            parts.append("--q 2")
+        else:
+            parts.append(f"--q {quality}")
     if turbo:
         parts.append("--turbo")
     if draft:
         parts.append("--draft")
     if iw is not None and abs(float(iw) - 1.0) > 1e-6:
-        parts.append(f"--iw {float(iw):g}")
+        if "http://" in prompt or "https://" in prompt:
+            parts.append(f"--iw {float(iw):g}")
+        else:
+            print("[Midjourney Direct] Warning: image_weight (--iw) ignored because prompt contains no image URL.")
     if negative and negative.strip():
         parts.append(f"--no {negative.strip()}")
     if tile:
@@ -195,24 +261,45 @@ def _poll_for_completion(job_id, api_key, poll_interval, timeout):
 
         try:
             r = requests.get(url, headers=headers, timeout=30.0)
-            r.raise_for_status()
         except requests.RequestException as e:
             print(f"[Midjourney Direct] Poll error (will retry): {e}")
             time.sleep(poll_interval)
             continue
 
-        data = r.json()
+        if r.status_code in (400, 401, 403, 404):
+            raise RuntimeError(
+                f"[Midjourney Direct] Poll failed permanently (HTTP {r.status_code}): {r.text[:400]}"
+            )
+        if r.status_code >= 400:
+            print(f"[Midjourney Direct] Poll HTTP {r.status_code} (will retry): {r.text[:200]}")
+            time.sleep(poll_interval)
+            continue
+
+        try:
+            data = r.json()
+        except ValueError as e:
+            print(f"[Midjourney Direct] Non-JSON poll response (will retry): {e} | body={r.text[:200]!r}")
+            time.sleep(poll_interval)
+            continue
+        if not isinstance(data, dict):
+            print(f"[Midjourney Direct] Unexpected poll response type (will retry): {type(data).__name__}")
+            time.sleep(poll_interval)
+            continue
+
         status = data.get("status")
         if status != last_status:
-            print(f"[Midjourney Direct] Job {job_id[:8]}… status: {status} (elapsed {elapsed:.0f}s)")
+            print(f"[Midjourney Direct] Job {job_id[:8]}... status: {status} (elapsed {elapsed:.0f}s)")
             last_status = status
 
         if status == "completed":
             return data
-        if status == "failed":
+        if status in ("failed", "cancelled", "canceled", "error"):
             err = data.get("error") or {}
-            msg = err.get("message") or err.get("raw_message") or "unknown"
-            raise RuntimeError(f"[Midjourney Direct] Job failed: {msg}")
+            if isinstance(err, dict):
+                msg = err.get("message") or err.get("raw_message") or "unknown"
+            else:
+                msg = str(err)
+            raise RuntimeError(f"[Midjourney Direct] Job {status}: {msg}")
 
         time.sleep(poll_interval)
 
@@ -235,14 +322,14 @@ class MidjourneyGenerate:
                 "prompt": ("STRING", {
                     "multiline": True,
                     "default": "",
-                    "placeholder": "An elderly Parisian bookseller in his shop, golden hour side light…",
-                    "tooltip": "Midjourney prompt. Don't include flags here — wire the structured inputs below.",
+                    "placeholder": "An elderly Parisian bookseller in his shop, golden hour side light...",
+                    "tooltip": "Midjourney prompt. Don't include flags here - wire the structured inputs below.",
                 }),
                 "version": (list(VERSIONS.keys()), {
                     "default": "v7 (default)",
                     "tooltip": (
                         "v7 is the default for the standard LegNext pay-as-you-go tier. "
-                        "v8 / v8.1 / v8 hd require a LegNext Pro subscription. "
+                        "v8 / v8.1 / v8.2 / v8 hd require a LegNext Pro subscription. "
                         "niji-6 is the anime / East-Asian aesthetic model."
                     ),
                 }),
@@ -314,6 +401,12 @@ class MidjourneyGenerate:
     FUNCTION = "generate"
     CATEGORY = CATEGORY
 
+    @classmethod
+    def IS_CHANGED(cls, seed=0, **kwargs):
+        if not seed or int(seed) == 0:
+            return float("NaN")
+        return int(seed)
+
     def generate(self, prompt, version, aspect_ratio, seed,
                  style_raw=True, stylize=100, weird=0, chaos=0,
                  quality="1", turbo=False, draft=False, image_weight=1.0,
@@ -342,9 +435,12 @@ class MidjourneyGenerate:
             negative=negative,
             tile=tile,
         )
-        cache_key = _make_cache_key(text_with_flags)
+        if not seed or int(seed) == 0:
+            cache_key = _make_cache_key(f"{text_with_flags}|rand={uuid.uuid4().hex}")
+        else:
+            cache_key = _make_cache_key(text_with_flags)
 
-        print(f"[Midjourney Direct] Submitting: {text_with_flags[:160]}{'…' if len(text_with_flags) > 160 else ''}")
+        print(f"[Midjourney Direct] Submitting: {text_with_flags[:160]}{'...' if len(text_with_flags) > 160 else ''}")
 
         # Submit job
         headers = {
@@ -353,6 +449,7 @@ class MidjourneyGenerate:
         }
         body = {"text": text_with_flags}
 
+        r = None
         try:
             r = requests.post(DIFFUSION_ENDPOINT, headers=headers, json=body, timeout=30.0)
             r.raise_for_status()
@@ -362,12 +459,21 @@ class MidjourneyGenerate:
             except Exception:
                 err_body = r.text[:500] if r is not None else "(no body)"
             raise RuntimeError(
-                f"[Midjourney Direct] Submission failed: HTTP {r.status_code} — {err_body}"
+                f"[Midjourney Direct] Submission failed: HTTP {r.status_code} - {err_body}"
             ) from e
         except requests.RequestException as e:
             raise RuntimeError(f"[Midjourney Direct] Network error on submission: {e}") from e
 
-        submit_data = r.json()
+        try:
+            submit_data = r.json()
+        except ValueError as e:
+            raise RuntimeError(
+                f"[Midjourney Direct] Non-JSON submission response (HTTP {r.status_code}): {r.text[:400]}"
+            ) from e
+        if not isinstance(submit_data, dict):
+            raise RuntimeError(
+                f"[Midjourney Direct] Unexpected submission response: {str(submit_data)[:400]}"
+            )
         job_id = submit_data.get("job_id")
         if not job_id:
             raise RuntimeError(
@@ -392,8 +498,10 @@ class MidjourneyGenerate:
                 f"{json.dumps(result)[:500]}"
             )
 
-        # Download + tensorize
+        # Log URL before downloading so a CDN hiccup never loses a paid generation
+        print(f"[Midjourney Direct] Downloading image: {image_url}")
         pil_image = _download_image(image_url)
+        saved_path = _save_image(pil_image, job_id)
         tensor = _pil_to_tensor(pil_image)
 
         # Cost info
@@ -420,13 +528,13 @@ class MidjourneyGenerate:
         except Exception:
             elapsed_s = None
 
-        version_display = VERSIONS[version]
+        version_display = _resolve_version(version)
         cost_info = (
-            f"Midjourney {version_display} · {consumed_int} pts (~${usd:.3f})"
+            f"Midjourney {version_display} | {consumed_int} pts (~${usd:.3f})"
         )
         if elapsed_s is not None:
-            cost_info += f" · {elapsed_s:.0f}s"
-        cost_info += f" · seed {output.get('seed', 'auto')}"
+            cost_info += f" | {elapsed_s:.0f}s"
+        cost_info += f" | seed {output.get('seed', 'auto')} | {os.path.basename(saved_path)}"
 
         print(f"[Midjourney Direct] {cost_info}")
 

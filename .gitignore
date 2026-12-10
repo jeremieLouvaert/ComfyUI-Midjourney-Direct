@@ -4,4 +4,6 @@ __pycache__/
 *.pyd
 .DS_Store
 *.log
+.env
+output/
 legnext_api_key.txt

@@ -8,7 +8,7 @@ Midjourney has no official public API. This pack wraps **LegNext.ai**, a pool-ba
 
 ## Why LegNext
 
-When the predecessors (PiAPI, GoAPI) discontinued their Midjourney services in early 2026, LegNext absorbed both pools and is now the consolidation point of the third-party MJ market. Pure pay-as-you-go pricing, webhook + polling support, and full v6 / v7 / v8.1 / niji-6 coverage with all standard flags.
+When the predecessors (PiAPI, GoAPI) discontinued their Midjourney services in early 2026, LegNext absorbed both pools and is now the consolidation point of the third-party MJ market. Pure pay-as-you-go pricing, webhook + polling support, and full v6 / v7 / v8 / v8.1 / v8.2 / niji-6 coverage with all standard flags.
 
 ## Node
 
@@ -17,24 +17,24 @@ When the predecessors (PiAPI, GoAPI) discontinued their Midjourney services in e
 | Input | Type | Description |
 |-------|------|-------------|
 | `prompt` | STRING | Your imagine prompt. Don't include flags here, wire the structured inputs instead. |
-| `version` | COMBO | v7 (default), v6.1, v6, niji-6, plus v8 / v8.1 / v8 hd which require a LegNext **Pro** subscription on top of the free pay-as-you-go tier |
+| `version` | COMBO | v7 (default), v6.1, v6, niji-6, plus v8 / v8.1 / v8.2 / v8 hd which require a LegNext **Pro** subscription on top of the free pay-as-you-go tier |
 | `aspect_ratio` | COMBO | 1:1, 2:3, 3:2, 3:4, 4:3, 4:5, 5:4, 9:16, 16:9, 21:9 |
 | `seed` | INT | 0 = random. Same seed + prompt + params = consistent output. |
 | `style_raw` | BOOL (optional) | Default ON. Reduces MJ's heavy default stylization. |
-| `stylize` | INT (optional) | --s flag. 0–1000. Lower = more prompt-faithful. |
-| `weird` | INT (optional) | --weird. 0–3000. Unconventional aesthetic exploration. |
-| `chaos` | INT (optional) | --chaos. 0–100. Variety across the four grid tiles. |
+| `stylize` | INT (optional) | --s flag. 0-1000. Lower = more prompt-faithful. |
+| `weird` | INT (optional) | --weird. 0-3000. Unconventional aesthetic exploration. |
+| `chaos` | INT (optional) | --chaos. 0-100. Variety across the four grid tiles. |
 | `quality` | COMBO (optional) | --q. 0.25, 0.5, 1, 2, 4. Higher = more compute = more cost. |
 | `turbo` | BOOL (optional) | --turbo. 4x faster, 2x cost. |
 | `draft` | BOOL (optional) | --draft. Cheap, fast preview. |
-| `image_weight` | FLOAT (optional) | --iw. 0–3. Only meaningful when prompt includes an image URL. |
+| `image_weight` | FLOAT (optional) | --iw. 0-3. Only meaningful when prompt includes an image URL. |
 | `negative` | STRING (optional) | --no. Comma-separated tokens to exclude. |
 | `tile` | BOOL (optional) | --tile. Seamless tileable patterns. |
 | `poll_interval_seconds` | FLOAT (optional) | How often to check job status. Default 3s. |
 | `timeout_seconds` | FLOAT (optional) | Hard cap on total wait. Default 300s. |
 | `api_key` | STRING (optional) | LegNext API key (or use env/file). |
 
-**Outputs:** `image` (IMAGE, the 4-grid as one composite), `cost_info` (STRING, points consumed + USD estimate + elapsed), `cache_key` (STRING, for Hash Vault integration)
+**Outputs:** `image` (IMAGE, the 4-grid as one composite), `cost_info` (STRING, points consumed + USD estimate + elapsed), `cache_key` (STRING, for Hash Vault integration). Generated images are also auto-saved to `output/midjourney_direct/`.
 
 ## API key setup
 
@@ -48,7 +48,7 @@ Get a key at [legnext.ai](https://legnext.ai/).
 
 ## Cost notes
 
-- **v8.1 fast (default)**: ~$0.08 per image
+- **v7 (default) / v8.1 / v8.2 fast**: ~$0.08 per image
 - **v8 hd / premium**: ~$0.32 per image (4x cost)
 - **--turbo**: doubles the price for 4x speed
 - **--draft**: cheaper preview mode, useful for ideation
